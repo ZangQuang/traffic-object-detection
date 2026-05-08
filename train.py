@@ -6,6 +6,7 @@ Cach chay:
 """
 
 import os
+import csv
 import time
 import argparse
 import torch
@@ -92,8 +93,10 @@ def validate_one_epoch(model, loader, criterion, anchors, device):
     total_reg = 0
     n_batches = 0
     
-    # 2. mAP: Khởi tạo bộ tính mAP
-    metric = MeanAveragePrecision(box_format='xyxy', iou_type='bbox').to(device)
+    # 2. mAP: Khởi tạo bộ tính mAP (class_metrics=True để tính AP từng lớp)
+    metric = MeanAveragePrecision(
+        box_format='xyxy', iou_type='bbox', class_metrics=True
+    ).to(device)
 
     pbar = tqdm(loader, desc="Validating", leave=False)
     for images, targets in pbar:
@@ -146,11 +149,47 @@ def validate_one_epoch(model, loader, criterion, anchors, device):
 
     n = max(n_batches, 1)
     
-    # 2. mAP: Tính toán kết quả mAP@0.5 tổng
+    # 2. mAP: Tính toán kết quả mAP đầy đủ (bao gồm per-class)
     map_dict = metric.compute()
     map_50 = map_dict['map_50'].item()
     
-    return total_loss / n, total_cls / n, total_reg / n, map_50
+    return total_loss / n, total_cls / n, total_reg / n, map_50, map_dict
+
+
+def init_metrics_csv(csv_path, class_names):
+    """Tạo file CSV với header đầy đủ cho tất cả chỉ số."""
+    header = [
+        'epoch', 'time_s', 'lr',
+        # Train losses
+        'train_loss', 'train_cls_loss', 'train_reg_loss',
+        # Val losses
+        'val_loss', 'val_cls_loss', 'val_reg_loss',
+        # Overall mAP metrics
+        'mAP', 'mAP_50', 'mAP_75',
+        'mAP_small', 'mAP_medium', 'mAP_large',
+        # Overall mAR metrics
+        'mAR_1', 'mAR_10', 'mAR_100',
+        'mAR_small', 'mAR_medium', 'mAR_large',
+    ]
+    # Per-class AP@50
+    for name in class_names:
+        header.append(f'AP50_{name}')
+    # Per-class AR@100
+    for name in class_names:
+        header.append(f'AR100_{name}')
+
+    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+    return header
+
+
+def append_metrics_csv(csv_path, row_dict, header):
+    """Ghi thêm 1 dòng metrics vào file CSV."""
+    row = [row_dict.get(col, '') for col in header]
+    with open(csv_path, 'a', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(row)
 
 
 def main():
@@ -195,6 +234,11 @@ def main():
 
     os.makedirs(args.save_dir, exist_ok=True)
 
+    # 4. CSV Metrics: Khởi tạo file CSV để ghi chỉ số chi tiết
+    csv_path = os.path.join(args.save_dir, 'training_metrics.csv')
+    csv_header = init_metrics_csv(csv_path, CLASS_NAMES)
+    print(f"Metrics CSV: {csv_path}")
+
     # 2. mAP: Theo dõi model best bằng mAP thay vì Val Loss
     best_map = 0.0
 
@@ -208,8 +252,8 @@ def main():
             model, train_loader, criterion, optimizer, anchors, device, scaler
         )
         
-        # Validate (nhận thêm kết quả mAP)
-        val_loss, val_cls_l, val_reg_l, map_50 = validate_one_epoch(
+        # Validate (nhận thêm kết quả mAP đầy đủ)
+        val_loss, val_cls_l, val_reg_l, map_50, map_dict = validate_one_epoch(
             model, val_loader, criterion, anchors, device
         )
         
@@ -217,10 +261,63 @@ def main():
         lr = optimizer.param_groups[0]['lr']
         dt = time.time() - t0
 
+        # -- Trích xuất chỉ số tổng --
+        map_val   = map_dict['map'].item()
+        map_75    = map_dict['map_75'].item()
+        map_small = map_dict['map_small'].item()  if map_dict['map_small'].numel() > 0 else -1
+        map_med   = map_dict['map_medium'].item() if map_dict['map_medium'].numel() > 0 else -1
+        map_large = map_dict['map_large'].item()  if map_dict['map_large'].numel() > 0 else -1
+        mar_1     = map_dict['mar_1'].item()
+        mar_10    = map_dict['mar_10'].item()
+        mar_100   = map_dict['mar_100'].item()
+        mar_small = map_dict['mar_small'].item()  if map_dict['mar_small'].numel() > 0 else -1
+        mar_med   = map_dict['mar_medium'].item() if map_dict['mar_medium'].numel() > 0 else -1
+        mar_large = map_dict['mar_large'].item()  if map_dict['mar_large'].numel() > 0 else -1
+
         print(f"Epoch [{epoch+1}/{args.epochs}] Time: {dt:.1f}s LR: {lr:.6f}")
         print(f"  Train Loss: {train_loss:.4f} (cls: {train_cls_l:.4f}, reg: {train_reg_l:.4f})")
         print(f"  Val Loss:   {val_loss:.4f} (cls: {val_cls_l:.4f}, reg: {val_reg_l:.4f})")
-        print(f"  mAP@0.5:    {map_50:.4f}")
+        print(f"  mAP: {map_val:.4f} | mAP@50: {map_50:.4f} | mAP@75: {map_75:.4f}")
+        print(f"  mAR@1: {mar_1:.4f} | mAR@10: {mar_10:.4f} | mAR@100: {mar_100:.4f}")
+
+        # -- Trích xuất AP/AR per-class --
+        per_class_ap50 = {}
+        per_class_ar100 = {}
+        if 'map_per_class' in map_dict and map_dict['map_per_class'].numel() > 0:
+            ap_per = map_dict['map_per_class']
+            for i, name in enumerate(CLASS_NAMES):
+                if i < len(ap_per):
+                    per_class_ap50[name] = ap_per[i].item()
+                    print(f"    AP50 {name:>12s}: {ap_per[i].item():.4f}")
+        if 'mar_100_per_class' in map_dict and map_dict['mar_100_per_class'].numel() > 0:
+            ar_per = map_dict['mar_100_per_class']
+            for i, name in enumerate(CLASS_NAMES):
+                if i < len(ar_per):
+                    per_class_ar100[name] = ar_per[i].item()
+                    print(f"    AR100 {name:>11s}: {ar_per[i].item():.4f}")
+
+        # -- Ghi vào CSV --
+        row = {
+            'epoch': epoch + 1, 'time_s': f"{dt:.1f}", 'lr': f"{lr:.6f}",
+            'train_loss': f"{train_loss:.6f}",
+            'train_cls_loss': f"{train_cls_l:.6f}",
+            'train_reg_loss': f"{train_reg_l:.6f}",
+            'val_loss': f"{val_loss:.6f}",
+            'val_cls_loss': f"{val_cls_l:.6f}",
+            'val_reg_loss': f"{val_reg_l:.6f}",
+            'mAP': f"{map_val:.6f}", 'mAP_50': f"{map_50:.6f}", 'mAP_75': f"{map_75:.6f}",
+            'mAP_small': f"{map_small:.6f}",
+            'mAP_medium': f"{map_med:.6f}",
+            'mAP_large': f"{map_large:.6f}",
+            'mAR_1': f"{mar_1:.6f}", 'mAR_10': f"{mar_10:.6f}", 'mAR_100': f"{mar_100:.6f}",
+            'mAR_small': f"{mar_small:.6f}",
+            'mAR_medium': f"{mar_med:.6f}",
+            'mAR_large': f"{mar_large:.6f}",
+        }
+        for name in CLASS_NAMES:
+            row[f'AP50_{name}'] = f"{per_class_ap50.get(name, -1):.6f}"
+            row[f'AR100_{name}'] = f"{per_class_ar100.get(name, -1):.6f}"
+        append_metrics_csv(csv_path, row, csv_header)
 
         # Save latest
         latest_path = os.path.join(args.save_dir, 'model_latest.pth')
@@ -240,7 +337,9 @@ def main():
             print(f"  --> Saved NEW best model (mAP@0.5: {best_map:.4f})")
 
     print(f"\nDone! Best model saved at: {os.path.join(args.save_dir, 'model_best.pth')}")
+    print(f"All metrics exported to: {csv_path}")
 
 
 if __name__ == '__main__':
     main()
+
