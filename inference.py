@@ -16,7 +16,7 @@ from anchors import generate_anchors, post_process
 
 COLORS = {
     'person': '#00FF00', 'car': '#FF0000', 'bus': '#0000FF',
-    'truck': '#FFFF00', 'bicycle': '#FF00FF', 'motorcycle': '#00FFFF',
+    'truck': '#FFFF00', 'motorcycle': '#00FFFF',
 }
 
 

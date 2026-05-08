@@ -159,7 +159,7 @@ class DetectionLoss(nn.Module):
        -> Bbox chinh xac hon, dac biet khi vat the bi che khuat.
     """
 
-    def __init__(self, num_classes=6, reg_weight=2.0):
+    def __init__(self, num_classes=5, reg_weight=2.0):
         super().__init__()
         self.focal_loss = FocalLoss(alpha=0.25, gamma=2.0)
         self.num_classes = num_classes

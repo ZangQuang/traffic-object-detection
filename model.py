@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torchvision
 
-CLASS_NAMES = ['person', 'car', 'bus', 'truck', 'bicycle', 'motorcycle']
+CLASS_NAMES = ['person', 'car', 'bus', 'truck', 'motorcycle']
 NUM_CLASSES = len(CLASS_NAMES)
 NUM_ANCHORS = 9  # 3 scales x 3 aspect ratios
 
@@ -231,7 +231,7 @@ class SimpleDetector(nn.Module):
 
 
 if __name__ == '__main__':
-    model = SimpleDetector(num_classes=6)
+    model = SimpleDetector(num_classes=NUM_CLASSES)
     x = torch.randn(1, 3, 640, 640)
     cls, reg = model(x)
     total = sum(p.numel() for p in model.parameters())
