@@ -11,7 +11,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 import torchvision.transforms.functional as F
 
-from model import SimpleDetector, CLASS_NAMES, NUM_CLASSES
+from model import SimpleDetector, CLASS_NAMES, NUM_CLASSES, IMAGE_SIZE
 from anchors import generate_anchors, post_process
 
 COLORS = {
@@ -20,7 +20,7 @@ COLORS = {
 }
 
 
-def detect(model, image, anchors, device, conf=0.5, nms=0.5):
+def detect(model, image, anchors, device, conf=0.5, nms=0.5, orig_size=None):
     """Chay detection tren 1 anh PIL."""
     img_tensor = F.to_tensor(image).unsqueeze(0).to(device)
 
@@ -33,9 +33,12 @@ def detect(model, image, anchors, device, conf=0.5, nms=0.5):
     )
 
     # Scale boxes theo kich thuoc anh goc
-    w, h = image.size
-    boxes[:, [0, 2]] *= w / 512.0
-    boxes[:, [1, 3]] *= h / 512.0
+    if orig_size is not None:
+        w, h = orig_size
+    else:
+        w, h = image.size
+    boxes[:, [0, 2]] *= w / IMAGE_SIZE
+    boxes[:, [1, 3]] *= h / IMAGE_SIZE
 
     return boxes.cpu(), labels.cpu(), scores.cpu()
 
@@ -66,7 +69,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--image', type=str, required=True)
     parser.add_argument('--weights', type=str, required=True)
-    parser.add_argument('--conf', type=float, default=0.5)
+    parser.add_argument('--conf', type=float, default=0.4)
     parser.add_argument('--output', type=str, default='results/')
     args = parser.parse_args()
 
@@ -76,7 +79,7 @@ def main():
     model.load_state_dict(torch.load(args.weights, map_location=device, weights_only=True))
     model.to(device).eval()
 
-    anchors = generate_anchors(image_size=512).to(device)
+    anchors = generate_anchors(image_size=IMAGE_SIZE).to(device)
     os.makedirs(args.output, exist_ok=True)
 
     # Xu ly file hoac thu muc
@@ -88,9 +91,10 @@ def main():
 
     for path in files:
         image = Image.open(path).convert('RGB')
-        image_resized = image.resize((512, 512))
+        image_resized = image.resize((IMAGE_SIZE, IMAGE_SIZE))
 
-        boxes, labels, scores = detect(model, image_resized, anchors, device, args.conf)
+        boxes, labels, scores = detect(model, image_resized, anchors, device, args.conf,
+                                        orig_size=image.size)
 
         result = draw(image.copy(), boxes, labels, scores)
         out = os.path.join(args.output, os.path.basename(path))

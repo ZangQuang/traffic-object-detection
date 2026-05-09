@@ -14,29 +14,35 @@ import torchvision
 def generate_anchors(image_size=640, feature_sizes=None, strides=None,
                      anchor_sizes=None, aspect_ratios=None):
     """
-    Tao anchor boxes cho tat ca vi tri tren 3 scale.
+    Tao anchor boxes cho tat ca vi tri tren 3 scale (da bo P2).
 
     Moi vi tri tren feature map co 9 anchors:
       3 kich thuoc x 3 ty le = 9 anchor/vi tri
 
     Vi du voi input 640x640:
-      P3 (80x80):  80*80*9  = 57600 anchors (vat the nho)
-      P4 (40x40):  40*40*9  = 14400 anchors (vat the vua)
-      P5 (20x20):  20*20*9  =  3600 anchors (vat the lon)
-      Tong:                   75600 anchors
+      P3 (80x80):   80*80*9   = 57600 anchors  (vat the nho: nguoi, xe may)
+      P4 (40x40):   40*40*9   = 14400 anchors  (vat the vua: xe hoi)
+      P5 (20x20):   20*20*9   =  3600 anchors  (vat the lon: xe bus, xe tai)
+      Tong:                     75,600 anchors  (giam 4x so voi 306K)
+
+    Ly do bo P2:
+      - Dataset khong co vat the nho < 32px (0% small objects)
+      - P2 tao 230K anchors nhung chi co ~105 positive/anh (0.045%)
+      - Giu P2: ty le neg:pos = 347:1  |  Bo P2: ty le neg:pos = 95:1
 
     Returns:
         anchors: (75600, 4) tensor [x1, y1, x2, y2] toa do tuyet doi
     """
     if feature_sizes is None:
-        feature_sizes = [image_size // 8, image_size // 16, image_size // 32]       # H, W cua P3, P4, P5
+        # Bo P2 (stride=4): chi giu P3, P4, P5
+        feature_sizes = [image_size // 8, image_size // 16, image_size // 32]
     if strides is None:
-        strides = [8, 16, 32]              # Stride tuong ung
+        strides = [8, 16, 32]              # P3, P4, P5
     if anchor_sizes is None:
         anchor_sizes = [
-            [16, 32, 64],     # P3: vat the nho
-            [32, 64, 128],    # P4: vat the vua
-            [64, 128, 256],   # P5: vat the lon
+            [32, 64, 128],    # P3: vat the nho (nguoi, xe may)
+            [64, 128, 256],   # P4: vat the vua (xe hoi, xe may gan)
+            [128, 256, 512],  # P5: vat the lon (xe bus, xe tai)
         ]
     if aspect_ratios is None:
         aspect_ratios = [0.5, 1.0, 2.0]   # ngang, vuong, doc
@@ -67,7 +73,6 @@ def generate_anchors(image_size=640, feature_sizes=None, strides=None,
                 anchor = torch.stack([x1, y1, x2, y2], dim=1)  # (feat^2, 4)
                 all_anchors.append(anchor)
 
-    # Noi tat ca: (75600, 4)
     anchors = torch.cat(all_anchors, dim=0)
 
     # Clamp trong pham vi anh
@@ -96,7 +101,7 @@ def compute_iou(boxes1, boxes2):
     return inter / (union + 1e-7)
 
 
-def match_anchors(anchors, gt_boxes, gt_labels, pos_iou=0.5, neg_iou=0.4):
+def match_anchors(anchors, gt_boxes, gt_labels, pos_iou=0.4, neg_iou=0.3):
     """
     Match anchors voi ground truth boxes.
 
@@ -200,19 +205,24 @@ def decode_boxes(offsets, anchors):
 
 
 def post_process(cls_logits, reg_offsets, anchors,
-                 conf_thresh=0.5, nms_thresh=0.5, max_detections=100):
+                 conf_thresh=0.5, nms_thresh=0.5, max_detections=100,
+                 pre_nms_topk=1000):
     """
     Xu ly output cua model thanh ket qua cuoi cung.
 
     1. Decode bbox offsets thanh toa do tuyet doi
     2. Loc theo confidence threshold
-    3. NMS loai bo bbox trung lap
-    4. Tra ve top-k detections
+    3. Pre-NMS: chi giu top-K boxes (tranh OOM voi 306K anchors)
+    4. NMS loai bo bbox trung lap
+    5. Tra ve top-k detections
 
     Args:
         cls_logits:  (N, num_classes) raw logits
         reg_offsets: (N, 4) predicted offsets
         anchors:     (N, 4) anchor boxes
+        pre_nms_topk: gioi han so boxes truoc NMS (mac dinh 1000)
+                      Voi P2 (306K anchors), neu khong gioi han
+                      NMS se can tinh IoU matrix qua lon -> OOM
 
     Returns:
         boxes:  (D, 4) detected boxes [x1, y1, x2, y2]
@@ -240,11 +250,21 @@ def post_process(cls_logits, reg_offsets, anchors,
     if len(boxes) == 0:
         return torch.zeros(0, 4), torch.zeros(0, dtype=torch.long), torch.zeros(0)
 
+    # Pre-NMS: chi giu top-K boxes co score cao nhat
+    # Tranh OOM khi NMS phai tinh IoU matrix (K x K)
+    if len(boxes) > pre_nms_topk:
+        topk_scores, topk_idx = max_scores.topk(pre_nms_topk)
+        boxes = boxes[topk_idx]
+        max_scores = topk_scores
+        class_ids = class_ids[topk_idx]
+
     # Class labels: +1 de khop voi GT format (1-6)
     class_ids = class_ids + 1
 
-    # NMS theo tung class
-    keep = torchvision.ops.batched_nms(boxes, max_scores, class_ids, nms_thresh)
+    # NMS theo tung class (chay tren CPU de tranh OOM GPU)
+    keep = torchvision.ops.batched_nms(
+        boxes.cpu(), max_scores.cpu(), class_ids.cpu(), nms_thresh
+    )
     keep = keep[:max_detections]
 
     return boxes[keep], class_ids[keep], max_scores[keep]

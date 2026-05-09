@@ -19,6 +19,8 @@ from PIL import Image
 import torchvision.transforms.functional as F
 import random
 
+from model import IMAGE_SIZE
+
 
 class TrafficDataset(Dataset):
     """
@@ -53,6 +55,11 @@ class TrafficDataset(Dataset):
         self.label_dir = label_dir
         self.train = train
 
+        # Co dieu khien augmentation manh (Mosaic, CutOut)
+        # Tat o 10 epochs cuoi de fine-tune tren anh sach
+        # Giong YOLO: tat mosaic o cuoi giup model hoc chinh xac hon
+        self.use_strong_aug = True
+
         # Loc cac file anh hop le
         valid_ext = ('.jpg', '.jpeg', '.png', '.bmp')
         self.images = sorted([
@@ -65,10 +72,15 @@ class TrafficDataset(Dataset):
 
         print(f"Dataset: {len(self.images)} anh tu '{img_dir}'")
 
+    def set_strong_aug(self, enabled):
+        """Bat/tat augmentation manh (Mosaic, CutOut).
+        Goi train_dataset.set_strong_aug(False) o 10 epochs cuoi."""
+        self.use_strong_aug = enabled
+
     def __len__(self):
         return len(self.images)
 
-    def _load_image_and_target(self, idx, target_size=512):
+    def _load_image_and_target(self, idx, target_size=IMAGE_SIZE):
         """Hàm phụ trợ để đọc 1 ảnh và target tương ứng"""
         img_name = self.images[idx]
         img_path = os.path.join(self.img_dir, img_name)
@@ -118,7 +130,7 @@ class TrafficDataset(Dataset):
         }
         return image, target
 
-    def _load_mosaic(self, idx, mosaic_size=512):
+    def _load_mosaic(self, idx, mosaic_size=IMAGE_SIZE):
         """Ghép 4 ảnh lại thành 1 ảnh Mosaic kích thước mosaic_size x mosaic_size"""
         indices = [idx] + [random.randint(0, len(self.images) - 1) for _ in range(3)]
         
@@ -174,8 +186,9 @@ class TrafficDataset(Dataset):
         return mosaic_img, target
 
     def __getitem__(self, idx):
-        if self.train and random.random() > 1:
-            image, target = self._load_mosaic(idx, mosaic_size=512)
+        # Mosaic: chi dung khi training VA strong_aug = True
+        if self.train and self.use_strong_aug and random.random() > 0.5:
+            image, target = self._load_mosaic(idx, mosaic_size=IMAGE_SIZE)
         else:
             image, target = self._load_image_and_target(idx)
 
@@ -190,26 +203,77 @@ class TrafficDataset(Dataset):
 
     def _augment(self, image, target):
         """
-        Data augmentation don gian cho training.
-        Chi ap dung cac augmentation khong lam mat doi tuong.
+        Data augmentation cho training.
+
+        2 che do:
+          STRONG (epochs dau): Mosaic + Flip + Color Jitter manh + CutOut
+            -> Tao do da dang toi da, model hoc tong quat
+          LIGHT (10 epochs cuoi): chi Flip + Color Jitter nhe
+            -> Fine-tune tren anh sach, model hoc chinh xac hon
+            -> Giong YOLO: tat mosaic cuoi cung de tang mAP 1-2%
         """
-        # Lat ngang ngau nhien (50%)
+        # 1. Lat ngang ngau nhien (50%) - LUON BAT
         if random.random() > 0.5:
             image = F.hflip(image)
             w, _ = image.size
             boxes = target['boxes']
             if len(boxes) > 0:
-                # Lat toa do x: x_new = W - x_old
                 boxes[:, [0, 2]] = w - boxes[:, [2, 0]]
                 target['boxes'] = boxes
 
-        # Thay doi do sang/tuong phan ngau nhien
-        if random.random() > 0.5:
-            image = F.adjust_brightness(image, random.uniform(0.7, 1.3))
-        if random.random() > 0.5:
-            image = F.adjust_contrast(image, random.uniform(0.7, 1.3))
+        if self.use_strong_aug:
+            # === CHE DO STRONG: augmentation manh ===
+            # 2a. Color Jitter manh
+            if random.random() > 0.5:
+                image = F.adjust_brightness(image, random.uniform(0.5, 1.5))
+            if random.random() > 0.5:
+                image = F.adjust_contrast(image, random.uniform(0.5, 1.5))
+            if random.random() > 0.5:
+                image = F.adjust_saturation(image, random.uniform(0.5, 1.5))
+            if random.random() > 0.3:
+                image = F.adjust_hue(image, random.uniform(-0.1, 0.1))
+
+            # 3. CutOut (50%): che 1 vung ngau nhien
+            if random.random() > 0.5:
+                image = self._cutout(image)
+        else:
+            # === CHE DO LIGHT: chi color jitter nhe ===
+            # Model fine-tune tren anh sach, khong bi nhieu boi CutOut/Mosaic
+            if random.random() > 0.5:
+                image = F.adjust_brightness(image, random.uniform(0.8, 1.2))
+            if random.random() > 0.5:
+                image = F.adjust_contrast(image, random.uniform(0.8, 1.2))
 
         return image, target
+
+    def _cutout(self, image, max_ratio=0.2):
+        """
+        CutOut: cat 1 vung vuong ngau nhien thanh mau xam (114, 114, 114).
+
+        max_ratio: kich thuoc vung cat toi da = 20% anh
+        Vi du: anh 512x512 -> vung cat toi da 102x102 pixels
+
+        Tai sao hieu qua:
+          - Truong hop 1: vung cat KHONG trung vat the -> anh nhu binh thuong
+          - Truong hop 2: vung cat CHE 1 PHAN vat the -> model phai dung
+            cac features khac de nhan dien (VD: thay nua than xe thay vi ca xe)
+          - Truong hop 3: vung cat CHE TOAN BO vat the nho -> model hoc
+            rang khong phai luc nao cung detect duoc -> giam false positive
+        """
+        from PIL import ImageDraw as ID
+        w, h = image.size
+        cut_w = random.randint(1, int(w * max_ratio))
+        cut_h = random.randint(1, int(h * max_ratio))
+        cx = random.randint(0, w - 1)
+        cy = random.randint(0, h - 1)
+        x1 = max(0, cx - cut_w // 2)
+        y1 = max(0, cy - cut_h // 2)
+        x2 = min(w, cx + cut_w // 2)
+        y2 = min(h, cy + cut_h // 2)
+        draw = ID.Draw(image)
+        draw.rectangle([x1, y1, x2, y2], fill=(114, 114, 114))
+        return image
+
 
 
 def collate_fn(batch):

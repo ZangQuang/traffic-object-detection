@@ -14,7 +14,7 @@ from torch.amp import GradScaler, autocast  # 1. AMP: import GradScaler va autoc
 from tqdm import tqdm
 from torchmetrics.detection.mean_ap import MeanAveragePrecision  # 2. mAP: import MeanAveragePrecision
 
-from model import SimpleDetector, NUM_CLASSES, CLASS_NAMES
+from model import SimpleDetector, NUM_CLASSES, CLASS_NAMES, IMAGE_SIZE
 from dataset import TrafficDataset, collate_fn, create_dataloaders
 from anchors import generate_anchors, match_anchors, post_process  # 2. mAP: them post_process
 from loss import DetectionLoss
@@ -125,8 +125,15 @@ def validate_one_epoch(model, loader, criterion, anchors, device):
                 cls_logits[b], reg_offsets[b], anchors,
                 conf_thresh=0.05, nms_thresh=0.5 # conf thấp để tính mAP chính xác
             )
-            preds_list.append({"boxes": pred_boxes, "scores": pred_scores, "labels": pred_labels})
-            targets_list.append({"boxes": gt_boxes, "labels": gt_labels})
+            preds_list.append({
+                "boxes": pred_boxes.cpu(),
+                "scores": pred_scores.cpu(),
+                "labels": pred_labels.cpu()
+            })
+            targets_list.append({
+                "boxes": gt_boxes.cpu(),
+                "labels": gt_labels.cpu()
+            })
 
         # 2. mAP: Đẩy kết quả vào bộ đếm
         metric.update(preds_list, targets_list)
@@ -200,6 +207,8 @@ def main():
     parser.add_argument('--lr', type=float, default=0.001)
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--save-dir', type=str, default='checkpoints/')
+    parser.add_argument('--patience', type=int, default=10,
+                        help='Early stopping: dung neu mAP khong tang sau N epochs')
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -216,17 +225,24 @@ def main():
     print(f"Model params: {total_params:,}")
 
     # Anchors (tao 1 lan, dung lai moi batch)
-    anchors = generate_anchors(image_size=512).to(device)
+    anchors = generate_anchors(image_size=IMAGE_SIZE).to(device)
     print(f"Anchors: {anchors.shape[0]:,}")
 
     # Loss & Optimizer
     criterion = DetectionLoss(num_classes=NUM_CLASSES)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
+
+    # 6. Weight Decay: tang tu 1e-4 -> 5e-4
+    # Phat cac weights qua lon, ep model hoc features don gian hon
+    # -> giam overfitting, model tong quat hoa tot hon
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=5e-4)
     
-    # 3. Warmup LR: Tăng LR từ từ trong 3 epoch đầu, sau đó giảm dần
-    from torch.optim.lr_scheduler import LinearLR, StepLR, SequentialLR
+    # 7. Cosine Annealing LR: thay StepLR
+    # StepLR giam LR dot ngot (0.001 -> 0.0005 tai epoch 20) -> model bi "soc"
+    # Cosine giam tu tu theo duong cong cosine -> chuyen tiep muot, converge tot hon
+    #   LR = lr_min + 0.5 * (lr_max - lr_min) * (1 + cos(epoch/T_max * pi))
+    from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
     warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=3)
-    main_scheduler = StepLR(optimizer, step_size=20, gamma=0.5)
+    main_scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs - 3, eta_min=1e-6)
     scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, main_scheduler], milestones=[3])
 
     # 1. AMP: Khởi tạo GradScaler để scale gradient (tránh underflow của FP16)
@@ -241,12 +257,22 @@ def main():
 
     # 2. mAP: Theo dõi model best bằng mAP thay vì Val Loss
     best_map = 0.0
+    no_improve = 0  # 5. Early Stopping: đếm số epoch không cải thiện
 
     # Training loop
-    print(f"\nTraining {args.epochs} epochs...")
+    print(f"\nTraining {args.epochs} epochs (early stopping patience={args.patience})...")
+    close_epochs = 10  # Tat augmentation manh o 10 epochs cuoi
     for epoch in range(args.epochs):
         t0 = time.time()
-        
+
+        # 8. Tat Mosaic + CutOut o 10 epochs cuoi de fine-tune tren anh sach
+        # Giong YOLO: giai doan cuoi model can hoc chinh xac tren anh that
+        # thay vi anh da bi bien doi manh (mosaic, cutout)
+        remaining = args.epochs - epoch
+        if remaining == close_epochs:
+            train_loader.dataset.set_strong_aug(False)
+            print(f"  >> Tat Mosaic + CutOut cho {close_epochs} epochs cuoi (fine-tune)")
+
         # Train (truyền scaler vào)
         train_loss, train_cls_l, train_reg_l = train_one_epoch(
             model, train_loader, criterion, optimizer, anchors, device, scaler
@@ -329,12 +355,20 @@ def main():
             'map_50': map_50
         }, latest_path)
 
-        # Save best: Lưu nếu mAP cao hơn kỷ lục cũ
+        # Save best + Early Stopping
         if map_50 > best_map:
             best_map = map_50
+            no_improve = 0
             best_path = os.path.join(args.save_dir, 'model_best.pth')
             torch.save(model.state_dict(), best_path)
             print(f"  --> Saved NEW best model (mAP@0.5: {best_map:.4f})")
+        else:
+            no_improve += 1
+            print(f"  No improvement for {no_improve}/{args.patience} epochs")
+            if no_improve >= args.patience:
+                print(f"\n*** Early Stopping at epoch {epoch+1}! ***")
+                print(f"*** Best mAP@0.5: {best_map:.4f} ***")
+                break
 
     print(f"\nDone! Best model saved at: {os.path.join(args.save_dir, 'model_best.pth')}")
     print(f"All metrics exported to: {csv_path}")
@@ -342,4 +376,5 @@ def main():
 
 if __name__ == '__main__':
     main()
+
 

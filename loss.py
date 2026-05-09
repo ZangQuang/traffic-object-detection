@@ -25,7 +25,7 @@ class FocalLoss(nn.Module):
     FL(p) = -alpha * (1-p)^gamma * log(p)
     """
 
-    def __init__(self, alpha=0.25, gamma=2.0):
+    def __init__(self, alpha=0.25, gamma=2.5):
         super().__init__()
         self.alpha = alpha
         self.gamma = gamma
@@ -51,25 +51,39 @@ class FocalLoss(nn.Module):
         loss = alpha_t * focal_weight * ce
         return loss.sum()
 
+    def forward_per_sample(self, logits, targets):
+        """Tra ve loss tung sample (khong sum), dung cho Hard Negative Mining.
+        Output: (N,) loss cua tung sample."""
+        p = logits.sigmoid()
+        ce = F.binary_cross_entropy_with_logits(logits, targets, reduction='none')
+        p_t = p * targets + (1 - p) * (1 - targets)
+        focal_weight = (1 - p_t) ** self.gamma
+        alpha_t = self.alpha * targets + (1 - self.alpha) * (1 - targets)
+        loss = alpha_t * focal_weight * ce
+        return loss.sum(dim=1)  # (N,) - sum theo C classes, giu nguyen N samples
 
-def giou_loss(pred_offsets, target_offsets, anchors):
+
+def ciou_loss(pred_offsets, target_offsets, anchors):
     """
-    Generalized IoU Loss - Tu viet tu dau.
+    Complete IoU Loss - Nang cap tu GIoU.
 
-    Tai sao GIoU tot hon Smooth L1:
-    ───────────────────────────────
-    Smooth L1 coi 4 toa do (x, y, w, h) la DOC LAP:
-      L = |dx_pred - dx_gt| + |dy_pred - dy_gt| + ...
-      -> Co the loss thap nhung bbox van lech nhieu
+    CIoU = IoU - (distance^2 / diagonal^2) - alpha * v
 
-    GIoU toi uu truc tiep DIEN TICH GIAO giua 2 box:
-      GIoU = IoU - (Area_enclosing - Area_union) / Area_enclosing
-      L = 1 - GIoU
-      -> Dam bao bbox du doan sat bbox thuc te
+    So voi GIoU, CIoU them 2 thanh phan:
+    ─────────────────────────────────────
+    1. DISTANCE PENALTY: (khoang cach tam)^2 / (duong cheo enclosing box)^2
+       -> Phat khi tam predicted box xa tam GT box
+       -> Huong dan model dich chuyen box ve dung vi tri
+
+    2. ASPECT RATIO PENALTY: alpha * v
+       v = (4/pi^2) * (arctan(gt_w/gt_h) - arctan(pred_w/pred_h))^2
+       -> Phat khi ti le chieu dai/rong cua predicted box khac GT
+       -> Huong dan model chinh hinh dang box cho dung
 
     Vi du truc quan:
-      Smooth L1: dx=0 va dy=0 nhung dw va dh lech -> loss thap, box sai
-      GIoU:      Box giao it -> loss cao -> buoc phai chinh ca 4 toa do
+      GIoU:  2 box cung IoU=0.5 nhung lech ngang vs lech doc -> cung loss
+      CIoU:  Box lech xa tam -> phat nhieu hon, box sai ti le -> phat them
+             -> Model duoc huong dan chinh xac hon ve CA vi tri LAN hinh dang
 
     Args:
         pred_offsets:   (M, 4) predicted offsets [dx, dy, dw, dh]
@@ -77,8 +91,10 @@ def giou_loss(pred_offsets, target_offsets, anchors):
         anchors:        (M, 4) anchor boxes [x1, y1, x2, y2]
 
     Returns:
-        loss: scalar GIoU loss
+        loss: scalar CIoU loss
     """
+    import math
+
     # ---- Buoc 1: Decode offsets thanh toa do tuyet doi ----
     # Anchor center + size
     a_cx = (anchors[:, 0] + anchors[:, 2]) / 2
@@ -123,45 +139,63 @@ def giou_loss(pred_offsets, target_offsets, anchors):
 
     iou = inter_area / union_area
 
-    # ---- Buoc 3: Tinh GIoU ----
-    # Enclosing box: hop nho nhat chua ca 2 box
+    # ---- Buoc 3: Distance Penalty ----
+    # Khoang cach binh phuong giua tam 2 box
+    center_dist = (pred_cx - gt_cx) ** 2 + (pred_cy - gt_cy) ** 2
+
+    # Duong cheo binh phuong cua enclosing box (hop nho nhat chua ca 2 box)
     encl_x1 = torch.min(pred_x1, gt_x1)
     encl_y1 = torch.min(pred_y1, gt_y1)
     encl_x2 = torch.max(pred_x2, gt_x2)
     encl_y2 = torch.max(pred_y2, gt_y2)
+    encl_diagonal = (encl_x2 - encl_x1) ** 2 + (encl_y2 - encl_y1) ** 2 + 1e-7
 
-    encl_area = (encl_x2 - encl_x1).clamp(min=0) * \
-                (encl_y2 - encl_y1).clamp(min=0) + 1e-7
+    # distance_penalty = d^2 / c^2 (nho la tot, 0 khi 2 tam trung nhau)
+    distance_penalty = center_dist / encl_diagonal
 
-    # GIoU = IoU - (encl_area - union_area) / encl_area
-    giou = iou - (encl_area - union_area) / encl_area
+    # ---- Buoc 4: Aspect Ratio Penalty ----
+    # v = do khac biet ve ti le w/h giua predicted va GT
+    # Dung arctan de so sanh goc nghieng cua 2 box
+    v = (4 / (math.pi ** 2)) * (
+        torch.atan(gt_w / (gt_h + 1e-7)) - torch.atan(pred_w / (pred_h + 1e-7))
+    ) ** 2
 
-    # Loss = 1 - GIoU (range [0, 2], thap la tot)
-    loss = (1 - giou).sum()
+    # alpha = trong so can bang, tang len khi IoU cao
+    # Khi IoU thap: uu tien tang dien tich giao truoc
+    # Khi IoU cao:  uu tien chinh ti le aspect ratio
+    with torch.no_grad():
+        alpha = v / (1 - iou + v + 1e-7)
+
+    # ---- Buoc 5: CIoU ----
+    # CIoU = IoU - distance_penalty - alpha * v
+    ciou = iou - distance_penalty - alpha * v
+
+    # Loss = 1 - CIoU (range [0, 2], thap la tot)
+    loss = (1 - ciou).sum()
 
     return loss
 
 
 class DetectionLoss(nn.Module):
     """
-    Tong hop loss cho object detection (v2: Vectorized + GIoU).
+    Tong hop loss cho object detection (v3: Vectorized + CIoU).
 
-    Total Loss = Focal Loss (cls) + lambda * GIoU Loss (reg)
+    Total Loss = Focal Loss (cls) + lambda * CIoU Loss (reg)
 
-    Nang cap so voi v1:
+    Nang cap so voi v2:
     ───────────────────
     1. VECTORIZED: Flatten (B, N, ...) -> (B*N, ...)
        Tinh toan tren toan bo batch 1 lan, khong dung for loop.
        -> Tang toc 2-3x tren GPU.
 
-    2. GIoU LOSS thay Smooth L1:
-       Toi uu truc tiep dien tich giao giua predicted box va GT box.
-       -> Bbox chinh xac hon, dac biet khi vat the bi che khuat.
+    2. CIoU LOSS thay GIoU:
+       Them penalty cho khoang cach tam + ti le aspect ratio.
+       -> Bbox chinh xac hon ve ca vi tri lan hinh dang.
     """
 
     def __init__(self, num_classes=5, reg_weight=2.0):
         super().__init__()
-        self.focal_loss = FocalLoss(alpha=0.25, gamma=2.0)
+        self.focal_loss = FocalLoss(alpha=0.25, gamma=2.5)
         self.num_classes = num_classes
         self.reg_weight = reg_weight
 
@@ -204,8 +238,11 @@ class DetectionLoss(nn.Module):
         num_pos = pos_mask.sum().clamp(min=1).float()
 
         # ════════════════════════════════════
-        # CLASSIFICATION LOSS (Focal Loss)
-        # Tinh tren tat ca valid anchors
+        # CLASSIFICATION LOSS (Focal Loss + Hard Negative Mining)
+        # Voi 306K anchors (P2), neu tinh loss tren tat ca ~300K negatives
+        # thi gradient bi "dim" boi background -> model khong hoc duoc.
+        # Giai phap: chi giu lai top negatives co loss cao nhat (hard negatives)
+        # Ti le neg:pos = 3:1 (giong SSD, Faster R-CNN)
         # ════════════════════════════════════
 
         # Lay valid anchors
@@ -220,10 +257,33 @@ class DetectionLoss(nn.Module):
                 ct_valid[pos_in_valid] - 1, C          # class 1-6 -> index 0-5
             ).to(cls_valid.dtype)
 
+        # Hard Negative Mining: chi giu 3*num_pos negatives co loss cao nhat
+        # Vi du: 100 positives -> giu 300 negatives kho nhat (tong 400 samples)
+        # thay vi 300,000 negatives lam loang gradient
+        neg_in_valid = ct_valid == 0
+        if neg_in_valid.any():
+            max_neg = int(num_pos.item() * 3)  # Ti le neg:pos = 3:1
+            num_neg = neg_in_valid.sum().item()
+            if num_neg > max_neg and max_neg > 0:
+                # Tinh loss cua tung negative, chon top-k cao nhat
+                with torch.no_grad():
+                    neg_loss_each = self.focal_loss.forward_per_sample(
+                        cls_valid[neg_in_valid], one_hot[neg_in_valid]
+                    )
+                    _, topk_idx = neg_loss_each.topk(max_neg)
+
+                # Tao mask: giu positives + top-k negatives
+                keep_mask = pos_in_valid.clone()
+                neg_indices = torch.where(neg_in_valid)[0]
+                keep_mask[neg_indices[topk_idx]] = True
+
+                cls_valid = cls_valid[keep_mask]
+                one_hot = one_hot[keep_mask]
+
         cls_loss = self.focal_loss(cls_valid, one_hot) / num_pos
 
         # ════════════════════════════════════
-        # REGRESSION LOSS (GIoU hoac Smooth L1)
+        # REGRESSION LOSS (CIoU hoac Smooth L1)
         # Chi tinh tren positive anchors
         # ════════════════════════════════════
 
@@ -232,9 +292,9 @@ class DetectionLoss(nn.Module):
             target_pos = reg_targets_flat[pos_mask]     # (P, 4)
 
             if anchors_flat is not None:
-                # GIoU Loss: toi uu truc tiep dien tich giao
+                # CIoU Loss: toi uu dien tich giao + khoang cach tam + ti le w/h
                 anchors_pos = anchors_flat[pos_mask]    # (P, 4)
-                reg_loss = self.reg_weight * giou_loss(
+                reg_loss = self.reg_weight * ciou_loss(
                     pred_pos, target_pos, anchors_pos
                 ) / num_pos
             else:
