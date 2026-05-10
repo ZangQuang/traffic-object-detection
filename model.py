@@ -172,7 +172,6 @@ class DetectionHead(nn.Module):
             nn.ReLU(inplace=True),
             nn.Conv2d(in_channels, in_channels, 3, padding=1),
             nn.ReLU(inplace=True),
-            nn.Dropout2d(dropout),       # Tat 20% feature maps ngau nhien
             nn.Conv2d(in_channels, num_anchors * num_classes, 3, padding=1),
         )  # Output: (B, 9*5, H, W) = (B, 45, H, W)
 
@@ -185,7 +184,6 @@ class DetectionHead(nn.Module):
             nn.ReLU(inplace=True),
             nn.Conv2d(in_channels, in_channels, 3, padding=1),
             nn.ReLU(inplace=True),
-            nn.Dropout2d(dropout),       # Tat 20% feature maps ngau nhien
             nn.Conv2d(in_channels, num_anchors * 4, 3, padding=1),
         )  # Output: (B, 9*4, H, W) = (B, 36, H, W)
 

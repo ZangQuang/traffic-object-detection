@@ -257,29 +257,8 @@ class DetectionLoss(nn.Module):
                 ct_valid[pos_in_valid] - 1, C          # class 1-6 -> index 0-5
             ).to(cls_valid.dtype)
 
-        # Hard Negative Mining: chi giu 3*num_pos negatives co loss cao nhat
-        # Vi du: 100 positives -> giu 300 negatives kho nhat (tong 400 samples)
-        # thay vi 300,000 negatives lam loang gradient
-        neg_in_valid = ct_valid == 0
-        if neg_in_valid.any():
-            max_neg = int(num_pos.item() * 3)  # Ti le neg:pos = 3:1
-            num_neg = neg_in_valid.sum().item()
-            if num_neg > max_neg and max_neg > 0:
-                # Tinh loss cua tung negative, chon top-k cao nhat
-                with torch.no_grad():
-                    neg_loss_each = self.focal_loss.forward_per_sample(
-                        cls_valid[neg_in_valid], one_hot[neg_in_valid]
-                    )
-                    _, topk_idx = neg_loss_each.topk(max_neg)
-
-                # Tao mask: giu positives + top-k negatives
-                keep_mask = pos_in_valid.clone()
-                neg_indices = torch.where(neg_in_valid)[0]
-                keep_mask[neg_indices[topk_idx]] = True
-
-                cls_valid = cls_valid[keep_mask]
-                one_hot = one_hot[keep_mask]
-
+        # Focal Loss tren TAT CA valid anchors (khong dung OHEM)
+        # Focal Loss da tu dong giam loss cua background, khong can vut bo anchors nao ca
         cls_loss = self.focal_loss(cls_valid, one_hot) / num_pos
 
         # ════════════════════════════════════

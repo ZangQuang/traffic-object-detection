@@ -203,9 +203,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data', type=str, default='data/')
     parser.add_argument('--epochs', type=int, default=50)
-    parser.add_argument('--batch', type=int, default=4)
-    parser.add_argument('--lr', type=float, default=0.001)
-    parser.add_argument('--workers', type=int, default=2)
+    parser.add_argument('--batch', type=int, default=16)
+    parser.add_argument('--lr', type=float, default=0.0002)
+    parser.add_argument('--workers', type=int, default=6)
     parser.add_argument('--save-dir', type=str, default='checkpoints/')
     parser.add_argument('--patience', type=int, default=10,
                         help='Early stopping: dung neu mAP khong tang sau N epochs')
@@ -231,19 +231,25 @@ def main():
     # Loss & Optimizer
     criterion = DetectionLoss(num_classes=NUM_CLASSES)
 
-    # 6. Weight Decay: tang tu 1e-4 -> 5e-4
-    # Phat cac weights qua lon, ep model hoc features don gian hon
-    # -> giam overfitting, model tong quat hoa tot hon
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=5e-4)
+    # 6. Sử dụng AdamW thay cho Adam để sửa lỗi weight decay
+    # Áp dụng Learning Rate phân tầng (Differential Learning Rate):
+    # - Backbone: Dùng LR nhỏ (args.lr / 10) để không làm hỏng features đã pre-train.
+    # - FPN & Head: Dùng LR bình thường (args.lr) để học nhanh từ đầu.
+    trainable_backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW([
+        {'params': trainable_backbone_params, 'lr': args.lr * 0.1},
+        {'params': model.fpn.parameters(), 'lr': args.lr},
+        {'params': model.head.parameters(), 'lr': args.lr}
+    ], weight_decay=1e-4)
     
     # 7. Cosine Annealing LR: thay StepLR
     # StepLR giam LR dot ngot (0.001 -> 0.0005 tai epoch 20) -> model bi "soc"
     # Cosine giam tu tu theo duong cong cosine -> chuyen tiep muot, converge tot hon
     #   LR = lr_min + 0.5 * (lr_max - lr_min) * (1 + cos(epoch/T_max * pi))
     from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
-    warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=3)
-    main_scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs - 3, eta_min=1e-6)
-    scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, main_scheduler], milestones=[3])
+    warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=5)
+    main_scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs - 5, eta_min=1e-6)
+    scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, main_scheduler], milestones=[5])
 
     # 1. AMP: Khởi tạo GradScaler để scale gradient (tránh underflow của FP16)
     scaler = GradScaler(device='cuda')
@@ -262,8 +268,20 @@ def main():
     # Training loop
     print(f"\nTraining {args.epochs} epochs (early stopping patience={args.patience})...")
     close_epochs = 10  # Tat augmentation manh o 10 epochs cuoi
+    warmup_epochs = 10 # Số epoch đầu tiên đóng băng backbone
+
     for epoch in range(args.epochs):
         t0 = time.time()
+
+        # 9. Đóng băng Backbone trong giai đoạn đầu (Warm-up)
+        if epoch == 0:
+            print(f"  >> [Warm-up] Đóng băng Backbone trong {warmup_epochs} epoch đầu.")
+            for param in trainable_backbone_params:
+                param.requires_grad = False
+        elif epoch == warmup_epochs:
+            print(f"  >> [Fine-tune] Mở khóa Backbone từ epoch {epoch+1}.")
+            for param in trainable_backbone_params:
+                param.requires_grad = True
 
         # 8. Tat Mosaic + CutOut o 10 epochs cuoi de fine-tune tren anh sach
         # Giong YOLO: giai doan cuoi model can hoc chinh xac tren anh that

@@ -20,7 +20,7 @@ COLORS = {
 }
 
 
-def detect(model, image, anchors, device, conf=0.5, nms=0.5, orig_size=None):
+def detect(model, image, anchors, device, conf=0, nms=0.5, orig_size=None):
     """Chay detection tren 1 anh PIL."""
     img_tensor = F.to_tensor(image).unsqueeze(0).to(device)
 
