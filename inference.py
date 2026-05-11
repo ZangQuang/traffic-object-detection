@@ -20,7 +20,7 @@ COLORS = {
 }
 
 
-def detect(model, image, anchors, device, conf=0, nms=0.5, orig_size=None):
+def detect(model, image, anchors, device, conf=0.7, nms=0.5, agnostic_nms=0.5, orig_size=None):
     """Chay detection tren 1 anh PIL."""
     img_tensor = F.to_tensor(image).unsqueeze(0).to(device)
 
@@ -31,6 +31,16 @@ def detect(model, image, anchors, device, conf=0, nms=0.5, orig_size=None):
         cls_logits[0], reg_offsets[0], anchors,
         conf_thresh=conf, nms_thresh=nms
     )
+
+    # --- Them logic NMS khong phan biet class (Class-Agnostic NMS) ---
+    # Loai bo cac box giao nhau nhieu hon muc agnostic_nms bat ke do la class gi
+    if len(boxes) > 1 and agnostic_nms < 1.0:
+        import torchvision
+        keep = torchvision.ops.nms(boxes, scores, agnostic_nms)
+        boxes = boxes[keep]
+        labels = labels[keep]
+        scores = scores[keep]
+    # -----------------------------------------------------------------
 
     # Scale boxes theo kich thuoc anh goc
     if orig_size is not None:
@@ -69,7 +79,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--image', type=str, required=True)
     parser.add_argument('--weights', type=str, required=True)
-    parser.add_argument('--conf', type=float, default=0.4)
+    parser.add_argument('--conf', type=float, default=0.6)
+    parser.add_argument('--agnostic-nms', type=float, default=0.5, help='Nguong IoU (phan tram giao nhau) de loai bo box trung lap bat ke class')
     parser.add_argument('--output', type=str, default='results/')
     args = parser.parse_args()
 
@@ -94,7 +105,7 @@ def main():
         image_resized = image.resize((IMAGE_SIZE, IMAGE_SIZE))
 
         boxes, labels, scores = detect(model, image_resized, anchors, device, args.conf,
-                                        orig_size=image.size)
+                                        agnostic_nms=args.agnostic_nms, orig_size=image.size)
 
         result = draw(image.copy(), boxes, labels, scores)
         out = os.path.join(args.output, os.path.basename(path))

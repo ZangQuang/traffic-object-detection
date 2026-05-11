@@ -1,1 +1,0 @@
-epoch,time_s,lr,train_loss,train_cls_loss,train_reg_loss,val_loss,val_cls_loss,val_reg_loss,mAP,mAP_50,mAP_75,mAP_small,mAP_medium,mAP_large,mAR_1,mAR_10,mAR_100,mAR_small,mAR_medium,mAR_large,AP50_person,AP50_car,AP50_bus,AP50_truck,AP50_motorcycle,AR100_person,AR100_car,AR100_bus,AR100_truck,AR100_motorcycle
